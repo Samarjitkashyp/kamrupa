@@ -44,6 +44,7 @@ class PostOut(BaseModel):
     my_reaction: str | None = None
     comments_count: int = 0
     shares_count: int = 0
+    is_saved: bool = False
     shared_post: Optional["PostOut"] = None
     page_id: int | None = None
     group_id: int | None = None

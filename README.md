@@ -1,19 +1,20 @@
-# Kamrupa — Facebook + Instagram Hybrid Social Media Platform
+# Kamrupa — Social Media Platform
 
-**Kamrupa** is a full-stack social media platform combining **Facebook's** community & social graph features (Posts, Multi-Reactions, Share, Pages, Groups, Friend Requests, Profile Intro/Cover) with **Instagram's** visual experience (24h Stories, Story Studio with Crop/Rotate/Text/Stickers, Highlights, Reels, Private Account Follow Approvals), built with **FastAPI**, **PostgreSQL**, **SQLAlchemy (Async)**, and **Alembic**.
+**Kamrupa** is a full-stack social media platform combining **Facebook's** community & social graph features (Posts, 6-Reaction Picker, Save & Share, Pages, Groups with a 4-step Creation Wizard, Friend Requests, Profile Cover/Avatar Management) with **Instagram's** visual experience (24h Stories, Story Studio with Crop/Rotate/Zoom/Text Styling, Highlights, Reels, Private Account Follow Approvals) and a **Creator Analytics Dashboard**, built with **FastAPI**, **React + Vite + Tailwind CSS**, **PostgreSQL**, **SQLAlchemy (Async)**, and **Alembic**.
 
 ---
 
 ## Features
 
-- **Authentication & Multi-User Accounts:** JWT-based signup/login (`bcrypt` password hashing), private/public account privacy toggle, and user discovery/blocking.
-- **Feed, Reels & Hashtags:** Create/edit/delete Text, Photo, Video, and Reel posts with `Public`, `Friends`, or `Only me` visibility, clickable `#hashtags`, and Trending Hashtags.
-- **Reactions, Comments & Sharing:** Facebook-style 6-reaction picker (`Like`, `Love`, `Haha`, `Wow`, `Sad`, `Angry`) with reaction summary counts, nested comments, and post sharing with embedded original post cards.
-- **Story Studio & Facebook-Style Story Viewer:** Direct photo/video upload, crop (`9:16`, `1:1`, `4:5`, `Orig`), zoom, rotate, draggable text overlays (colors, background pills, Neon/Outline/Bold effects), emoji stickers, 24h expiry, story reactions, DM replies, and permanent Story Highlights.
-- **Facebook-Style Profile Page:** Cover photo banner, profile picture, Intro details (`Work`, `Education`, `Location`, `Hometown`, `Bio`), Featured Highlights, 3×3 Photos grid, and List/Grid post views.
-- **Friends, Follow Requests, Notifications & Messenger:** Mutual friend requests (`Confirm`/`Delete`), private-account follow approvals (`Accept`/`Reject`), notifications bell with unread badge, and personal DM inbox/chat.
-- **Pages & Groups:** Create and follow Facebook-style Pages; create, join, and post inside Public/Private Groups with a Members directory.
-- **Custom Admin Control Center (`/admin`):** Light-gradient SaaS dashboard for platform metrics, user moderation (suspend/activate/promote/delete), and content moderation (posts, stories, comments).
+- **Landing Page & 4-Step Registration:** Assam-inspired landing page with dark gradient overlay, Login, and a 4-step Registration wizard (Profile Photo & Full Name with auto-generated unique username, Personal Details, Location/Mobile, Email/Postal Code).
+- **Feed, Reels & Saved Posts:** Create/edit/delete Text, Photo, Video, and Reel posts with `Public`, `Friends`, or `Only me` visibility, clickable `#hashtags`, clean video playback without native control bars, and a 3-dot post menu (`Save`, `Share`, `Copy Link`, `Edit`, `Delete`).
+- **Reactions, Comments & Sharing:** Facebook-style 6-reaction picker (`Like`, `Love`, `Haha`, `Wow`, `Sad`, `Angry`) with summary counts, nested comments, and post sharing with embedded original post cards.
+- **Story Studio & Story Viewer:** Photo/video upload, crop (`9:16`, `1:1`, `4:5`, `Orig`), zoom, rotate, draggable text overlays (colors, background pills, Neon/Outline/Bold styles), 24h expiry, story reactions, DM replies, and permanent Story Highlights.
+- **Facebook-Style Profile Page:** Cover photo & profile picture upload/replace/delete via direct file picker, Intro details (`Work`, `Education`, `Location`, `Hometown`, `Bio`), Featured Highlights, Photos grid, Reels tab, and Friends tab.
+- **Creator Analytics Dashboard:** Interactive charts for Day-wise, Week-wise, and Month-wise post views, Location-wise views, and detailed Likes, Comments, and Shares activity logs.
+- **Friends, Notifications & Messenger:** Mutual friend requests (`Confirm`/`Delete`), private-account follow approvals (`Accept`/`Reject`), notifications bell with unread badge, and real-time DM inbox/chat.
+- **Pages & Groups:** Create and follow Pages; create Groups via a 4-step wizard (Photo & Name, Category & Description, Public/Private, Cover Picture), join/leave groups, and post inside Group discussions.
+- **Admin Control Center (`/admin`):** Platform metrics, user moderation (suspend/activate/promote/delete), and content moderation (posts, stories, comments).
 
 ---
 
@@ -21,7 +22,7 @@
 
 - **Backend:** FastAPI, Uvicorn, Pydantic v2, Python-Jose (JWT), Bcrypt
 - **Database:** PostgreSQL, SQLAlchemy 2.0 (Async + `asyncpg`), Alembic
-- **Frontend & Admin UI:** HTML5, Tailwind CSS, Vanilla JavaScript, HTML5 Canvas (Story Studio)
+- **Web Frontend:** React 18, Vite, Tailwind CSS, Lucide Icons, Recharts, HTML5 Canvas (Story Studio)
 
 ---
 
@@ -33,7 +34,7 @@
    cd kamrupa
    ```
 
-2. **Create and activate virtual environment**
+2. **Create and activate Python virtual environment**
    ```powershell
    python -m venv .venv
    .\.venv\Scripts\Activate.ps1
@@ -57,14 +58,22 @@
    alembic upgrade head
    ```
 
-5. **Create an Admin user**
+5. **Build the React frontend**
+   ```powershell
+   cd frontend
+   npm install
+   npm run build
+   cd ..
+   ```
+
+6. **Create an Admin user**
    ```powershell
    python create_admin.py admin admin@kamrupa.app admin123
    ```
 
-6. **Start the server**
+7. **Start the server**
    ```powershell
-   uvicorn app.main:app --reload
+   uvicorn app.main:app --host 0.0.0.0 --port 8000
    ```
 
 ---

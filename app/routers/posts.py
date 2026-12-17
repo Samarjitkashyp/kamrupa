@@ -5,7 +5,7 @@ import re
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -15,11 +15,14 @@ from app.db.models import (
     Comment,
     Follow,
     FollowStatus,
+    Friendship,
     Group,
     MediaType,
     Page,
     Post,
+    PostView,
     Reaction,
+    SavedPost,
     Story,
     StoryReaction,
     User,
@@ -34,26 +37,34 @@ UPLOAD_DIR = Path(__file__).resolve().parents[2] / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"}
+VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".3gp", ".ogv"}
+
+
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
 async def upload_media(
     file: UploadFile = File(...),
     _: User = Depends(get_current_user),
 ):
     """Upload an image or video file locally and return its served URL."""
-    content_type = file.content_type or ""
-    if not (content_type.startswith("image/") or content_type.startswith("video/")):
+    content_type = (file.content_type or "").lower()
+    ext = Path(file.filename or "media").suffix.lower()
+    is_video = content_type.startswith("video/") or ext in VIDEO_EXTS
+    is_image = content_type.startswith("image/") or ext in IMAGE_EXTS
+    if not (is_image or is_video):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Only image or video files are supported",
         )
-    ext = Path(file.filename or "media").suffix.lower() or (".png" if content_type.startswith("image/") else ".mp4")
+    if not ext:
+        ext = ".mp4" if is_video else ".png"
     filename = f"{uuid4().hex}{ext}"
     dest = UPLOAD_DIR / filename
     data = await file.read()
     if len(data) > 50 * 1024 * 1024:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="File exceeds 50MB limit")
     dest.write_bytes(data)
-    return {"url": f"/uploads/{filename}", "media_type": "video" if content_type.startswith("video/") else "image"}
+    return {"url": f"/uploads/{filename}", "media_type": "video" if is_video else "image"}
 
 
 HASHTAG_RE = re.compile(r"#([A-Za-z0-9_]+)")
@@ -134,6 +145,16 @@ async def _enrich_posts(
         if pid is not None:
             shares_map[pid] = int(cnt)
 
+    saved_rows = (
+        await db.execute(
+            select(SavedPost.post_id).where(
+                SavedPost.post_id.in_(unique_ids),
+                SavedPost.user_id == current_user_id,
+            )
+        )
+    ).scalars().all()
+    saved_set = set(saved_rows)
+
     def _to_out(p: Post, include_shared: bool = True) -> PostOut:
         counts = reaction_counts_map.get(p.id, {})
         return PostOut(
@@ -150,6 +171,7 @@ async def _enrich_posts(
             my_reaction=my_rx_map.get(p.id),
             comments_count=comments_map.get(p.id, 0),
             shares_count=shares_map.get(p.id, 0),
+            is_saved=p.id in saved_set,
             shared_post=_to_out(p.shared_post, include_shared=False)
             if (include_shared and p.shared_post is not None)
             else None,
@@ -160,6 +182,52 @@ async def _enrich_posts(
         )
 
     return [_to_out(p) for p in posts]
+
+
+@router.get("/saved", response_model=list[PostOut])
+async def list_saved_posts(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List posts saved/bookmarked by the current user."""
+    stmt = (
+        select(Post)
+        .join(SavedPost, SavedPost.post_id == Post.id)
+        .options(*_post_load_options())
+        .where(SavedPost.user_id == current_user.id)
+        .order_by(desc(SavedPost.created_at))
+    )
+    posts = list((await db.execute(stmt)).scalars().all())
+    return await _enrich_posts(db, posts, current_user.id)
+
+
+@router.post("/{post_id}/save", status_code=status.HTTP_200_OK)
+async def toggle_save_post(
+    post_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Toggle save/bookmark state for a post."""
+    post = (await db.execute(select(Post).where(Post.id == post_id))).scalar_one_or_none()
+    if post is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+
+    existing = (
+        await db.execute(
+            select(SavedPost).where(
+                SavedPost.user_id == current_user.id,
+                SavedPost.post_id == post_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        await db.delete(existing)
+        await db.commit()
+        return {"post_id": post_id, "saved": False}
+
+    db.add(SavedPost(user_id=current_user.id, post_id=post_id))
+    await db.commit()
+    return {"post_id": post_id, "saved": True}
 
 
 @router.post("", response_model=PostOut, status_code=status.HTTP_201_CREATED)
@@ -205,15 +273,24 @@ async def get_feed(
     hashtag: str | None = Query(default=None, max_length=100),
     page_id: int | None = Query(default=None),
     group_id: int | None = Query(default=None),
+    reels_only: bool = Query(default=False),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Fetch home feed, optionally filtered by hashtag, page_id, or group_id."""
+    """Fetch home feed, optionally filtered by hashtag, page_id, group_id, or reels_only."""
     following_subq = select(Follow.following_id).where(
         Follow.follower_id == current_user.id,
         Follow.status == FollowStatus.ACCEPTED,
+    )
+    friends_as_req = select(Friendship.addressee_id).where(
+        Friendship.requester_id == current_user.id,
+        Friendship.status == FollowStatus.ACCEPTED,
+    )
+    friends_as_addr = select(Friendship.requester_id).where(
+        Friendship.addressee_id == current_user.id,
+        Friendship.status == FollowStatus.ACCEPTED,
     )
     stmt = select(Post).options(*_post_load_options())
 
@@ -226,9 +303,19 @@ async def get_feed(
             or_(
                 Post.user_id == current_user.id,
                 Post.visibility == Visibility.PUBLIC,
-                Post.user_id.in_(following_subq),
+                and_(
+                    Post.visibility == Visibility.FRIENDS,
+                    or_(
+                        Post.user_id.in_(following_subq),
+                        Post.user_id.in_(friends_as_req),
+                        Post.user_id.in_(friends_as_addr),
+                    ),
+                ),
             )
         )
+
+    if reels_only:
+        stmt = stmt.where(Post.media_type.in_([MediaType.REEL, MediaType.VIDEO]))
 
     if hashtag:
         clean_tag = hashtag.strip().lstrip("#")
@@ -237,7 +324,189 @@ async def get_feed(
 
     stmt = stmt.order_by(desc(Post.created_at)).limit(limit).offset(offset)
     posts = list((await db.execute(stmt)).scalars().all())
+    if posts:
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=10)
+        pid_list = [p.id for p in posts]
+        recent_pids = set(
+            (
+                await db.execute(
+                    select(PostView.post_id).where(
+                        PostView.post_id.in_(pid_list),
+                        PostView.viewer_id == current_user.id,
+                        PostView.created_at >= cutoff,
+                    )
+                )
+            ).scalars().all()
+        )
+        viewer_loc = (current_user.location or current_user.hometown or "Unknown").strip() or "Unknown"
+        added_view = False
+        for p in posts:
+            if p.id not in recent_pids:
+                db.add(PostView(post_id=p.id, viewer_id=current_user.id, location=viewer_loc))
+                added_view = True
+        if added_view:
+            await db.commit()
     return await _enrich_posts(db, posts, current_user.id)
+
+
+@router.post("/{post_id}/view", status_code=status.HTTP_200_OK)
+async def record_post_view(
+    post_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Record a view for a post with viewer location."""
+    post = (await db.execute(select(Post.id).where(Post.id == post_id))).scalar_one_or_none()
+    if post is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+    loc = (current_user.location or current_user.hometown or "Unknown").strip() or "Unknown"
+    db.add(PostView(post_id=post_id, viewer_id=current_user.id, location=loc))
+    await db.commit()
+    return {"post_id": post_id, "recorded": True}
+
+
+@router.get("/dashboard/analytics")
+async def get_dashboard_analytics(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return creator analytics for the current user's posts (views by day/week/month/location + likes/comments/shares)."""
+    my_posts = (
+        await db.execute(select(Post).where(Post.user_id == current_user.id).order_by(desc(Post.created_at)))
+    ).scalars().all()
+    post_map = {p.id: p for p in my_posts}
+    post_ids = list(post_map.keys())
+
+    now = datetime.now(timezone.utc)
+    today = now.date()
+
+    # Build 14-day, 8-week, 6-month buckets
+    day_keys = [(today - timedelta(days=i)) for i in range(13, -1, -1)]
+    day_counts = {d: 0 for d in day_keys}
+
+    def _week_start(d):
+        return d - timedelta(days=d.weekday())
+
+    cur_week = _week_start(today)
+    week_keys = [(cur_week - timedelta(weeks=i)) for i in range(7, -1, -1)]
+    week_counts = {w: 0 for w in week_keys}
+
+    month_keys = []
+    y, m = today.year, today.month
+    for _ in range(6):
+        month_keys.append((y, m))
+        m -= 1
+        if m == 0:
+            m = 12
+            y -= 1
+    month_keys.reverse()
+    month_counts = {mk: 0 for mk in month_keys}
+
+    location_counts: Counter[str] = Counter()
+    total_views = 0
+    likes_activity = []
+    comments_activity = []
+    shares_activity = []
+
+    if post_ids:
+        views_rows = (
+            await db.execute(select(PostView).where(PostView.post_id.in_(post_ids)))
+        ).scalars().all()
+        total_views = len(views_rows)
+        for v in views_rows:
+            dt = v.created_at.astimezone(timezone.utc).date()
+            if dt in day_counts:
+                day_counts[dt] += 1
+            ws = _week_start(dt)
+            if ws in week_counts:
+                week_counts[ws] += 1
+            mk = (dt.year, dt.month)
+            if mk in month_counts:
+                month_counts[mk] += 1
+            location_counts[(v.location or "Unknown").strip() or "Unknown"] += 1
+
+        rx_rows = (
+            await db.execute(
+                select(Reaction, User)
+                .join(User, User.id == Reaction.user_id)
+                .where(Reaction.post_id.in_(post_ids))
+                .order_by(desc(Reaction.created_at))
+                .limit(50)
+            )
+        ).all()
+        for rx, u in rx_rows:
+            p = post_map.get(rx.post_id)
+            likes_activity.append({
+                "user_id": u.id,
+                "username": u.username,
+                "full_name": u.full_name,
+                "avatar_url": u.avatar_url,
+                "reaction_type": rx.type.value if hasattr(rx.type, "value") else str(rx.type),
+                "post_id": rx.post_id,
+                "post_caption": (p.caption[:90] if p and p.caption else f"Post #{rx.post_id}"),
+                "created_at": rx.created_at.isoformat(),
+            })
+
+        c_rows = (
+            await db.execute(
+                select(Comment, User)
+                .join(User, User.id == Comment.user_id)
+                .where(Comment.post_id.in_(post_ids))
+                .order_by(desc(Comment.created_at))
+                .limit(50)
+            )
+        ).all()
+        for c, u in c_rows:
+            p = post_map.get(c.post_id)
+            comments_activity.append({
+                "user_id": u.id,
+                "username": u.username,
+                "full_name": u.full_name,
+                "avatar_url": u.avatar_url,
+                "text": c.text,
+                "post_id": c.post_id,
+                "post_caption": (p.caption[:90] if p and p.caption else f"Post #{c.post_id}"),
+                "created_at": c.created_at.isoformat(),
+            })
+
+        s_rows = (
+            await db.execute(
+                select(Post, User)
+                .join(User, User.id == Post.user_id)
+                .where(Post.shared_post_id.in_(post_ids))
+                .order_by(desc(Post.created_at))
+                .limit(50)
+            )
+        ).all()
+        for sp, u in s_rows:
+            orig = post_map.get(sp.shared_post_id)
+            shares_activity.append({
+                "user_id": u.id,
+                "username": u.username,
+                "full_name": u.full_name,
+                "avatar_url": u.avatar_url,
+                "share_caption": sp.caption,
+                "post_id": sp.shared_post_id,
+                "post_caption": (orig.caption[:90] if orig and orig.caption else f"Post #{sp.shared_post_id}"),
+                "created_at": sp.created_at.isoformat(),
+            })
+
+    return {
+        "summary": {
+            "total_posts": len(post_ids),
+            "total_views": total_views,
+            "total_likes": len(likes_activity),
+            "total_comments": len(comments_activity),
+            "total_shares": len(shares_activity),
+        },
+        "views_daily": [{"label": d.strftime("%b %d"), "count": day_counts[d]} for d in day_keys],
+        "views_weekly": [{"label": f"Wk {w.strftime('%d %b')}", "count": week_counts[w]} for w in week_keys],
+        "views_monthly": [{"label": datetime(y, m, 1).strftime("%b %Y"), "count": month_counts[(y, m)]} for (y, m) in month_keys],
+        "views_by_location": [{"location": loc, "count": cnt} for loc, cnt in location_counts.most_common(10)],
+        "likes_activity": likes_activity,
+        "comments_activity": comments_activity,
+        "shares_activity": shares_activity,
+    }
 
 
 @router.get("/trending-hashtags", response_model=list[HashtagCount])
@@ -354,7 +623,16 @@ async def create_story(
     db.add(story)
     await db.commit()
     await db.refresh(story)
-    return story
+    return StoryOut(
+        id=story.id,
+        user_id=story.user_id,
+        author_username=current_user.username,
+        media_url=story.media_url,
+        caption=story.caption,
+        is_highlighted=story.is_highlighted,
+        created_at=story.created_at,
+        expires_at=story.expires_at,
+    )
 
 
 @router.get("/stories", response_model=list[StoryOut])
@@ -362,18 +640,31 @@ async def get_active_stories(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """List unexpired or highlighted stories from followed users and self."""
+    """List unexpired or highlighted stories from followed users, friends, and self."""
     now = datetime.now(timezone.utc)
     following_subq = select(Follow.following_id).where(
         Follow.follower_id == current_user.id,
         Follow.status == FollowStatus.ACCEPTED,
+    )
+    friends_as_req = select(Friendship.addressee_id).where(
+        Friendship.requester_id == current_user.id,
+        Friendship.status == FollowStatus.ACCEPTED,
+    )
+    friends_as_addr = select(Friendship.requester_id).where(
+        Friendship.addressee_id == current_user.id,
+        Friendship.status == FollowStatus.ACCEPTED,
     )
     stmt = (
         select(Story, User.username)
         .join(User, Story.user_id == User.id)
         .where(
             or_(Story.expires_at > now, Story.is_highlighted.is_(True)),
-            or_(Story.user_id == current_user.id, Story.user_id.in_(following_subq)),
+            or_(
+                Story.user_id == current_user.id,
+                Story.user_id.in_(following_subq),
+                Story.user_id.in_(friends_as_req),
+                Story.user_id.in_(friends_as_addr),
+            ),
         )
         .order_by(desc(Story.is_highlighted), desc(Story.created_at))
     )

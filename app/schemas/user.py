@@ -21,6 +21,13 @@ class UserPublic(BaseModel):
 
 class UserMe(UserPublic):
     email: str
+    gender: str | None = None
+    nationality: str | None = None
+    city: str | None = None
+    state: str | None = None
+    country: str | None = None
+    mobile_number: str | None = None
+    postal_code: str | None = None
 
 
 class UserUpdate(BaseModel):

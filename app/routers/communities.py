@@ -20,6 +20,14 @@ class PageCreate(BaseModel):
     cover_url: str | None = Field(default=None, max_length=500)
 
 
+class PageUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    category: str | None = Field(default=None, min_length=1, max_length=80)
+    description: str | None = Field(default=None, max_length=2000)
+    avatar_url: str | None = Field(default=None, max_length=500)
+    cover_url: str | None = Field(default=None, max_length=500)
+
+
 class PageOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -37,9 +45,20 @@ class PageOut(BaseModel):
 
 class GroupCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
+    category: str | None = Field(default=None, max_length=80)
     description: str | None = Field(default=None, max_length=2000)
+    avatar_url: str | None = Field(default=None, max_length=500)
     cover_url: str | None = Field(default=None, max_length=500)
     is_private: bool = False
+
+
+class GroupUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    category: str | None = Field(default=None, max_length=80)
+    description: str | None = Field(default=None, max_length=2000)
+    avatar_url: str | None = Field(default=None, max_length=500)
+    cover_url: str | None = Field(default=None, max_length=500)
+    is_private: bool | None = None
 
 
 class GroupOut(BaseModel):
@@ -48,7 +67,9 @@ class GroupOut(BaseModel):
     id: int
     owner_id: int
     name: str
+    category: str | None = None
     description: str | None = None
+    avatar_url: str | None = None
     cover_url: str | None = None
     is_private: bool
     members_count: int = 0
@@ -187,6 +208,71 @@ async def unfollow_page(
     return {"detail": "Unfollowed page"}
 
 
+@router.patch("/pages/{page_id}", response_model=PageOut)
+async def update_page(
+    page_id: int,
+    payload: PageUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Update a Page owned by the current user."""
+    page = (await db.execute(select(Page).where(Page.id == page_id))).scalar_one_or_none()
+    if page is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Page not found")
+    if page.owner_id != current_user.id and not current_user.is_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to edit this Page")
+
+    updates = payload.model_dump(exclude_unset=True)
+    for field, value in updates.items():
+        if isinstance(value, str) and field in ("name", "category"):
+            value = value.strip()
+        setattr(page, field, value)
+    await db.commit()
+    await db.refresh(page)
+
+    followers_count = (
+        await db.execute(select(func.count(PageFollow.id)).where(PageFollow.page_id == page.id))
+    ).scalar_one()
+    is_following = (
+        await db.execute(
+            select(PageFollow.id).where(
+                PageFollow.page_id == page.id,
+                PageFollow.user_id == current_user.id,
+            )
+        )
+    ).scalar_one_or_none() is not None
+
+    return PageOut(
+        id=page.id,
+        owner_id=page.owner_id,
+        name=page.name,
+        category=page.category,
+        description=page.description,
+        avatar_url=page.avatar_url,
+        cover_url=page.cover_url,
+        followers_count=int(followers_count or 0),
+        is_following=is_following,
+        created_at=page.created_at,
+    )
+
+
+@router.delete("/pages/{page_id}", status_code=status.HTTP_200_OK)
+async def delete_page(
+    page_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a Page owned by the current user."""
+    page = (await db.execute(select(Page).where(Page.id == page_id))).scalar_one_or_none()
+    if page is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Page not found")
+    if page.owner_id != current_user.id and not current_user.is_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to delete this Page")
+    await db.delete(page)
+    await db.commit()
+    return {"detail": "Page deleted"}
+
+
 @router.post("/groups", response_model=GroupOut, status_code=status.HTTP_201_CREATED)
 async def create_group(
     payload: GroupCreate,
@@ -197,7 +283,9 @@ async def create_group(
     group = Group(
         owner_id=current_user.id,
         name=payload.name.strip(),
+        category=payload.category.strip() if payload.category else None,
         description=payload.description,
+        avatar_url=payload.avatar_url,
         cover_url=payload.cover_url,
         is_private=payload.is_private,
     )
@@ -210,7 +298,9 @@ async def create_group(
         id=group.id,
         owner_id=group.owner_id,
         name=group.name,
+        category=group.category,
         description=group.description,
+        avatar_url=group.avatar_url,
         cover_url=group.cover_url,
         is_private=group.is_private,
         members_count=1,
@@ -255,7 +345,9 @@ async def list_groups(
             id=g.id,
             owner_id=g.owner_id,
             name=g.name,
+            category=g.category,
             description=g.description,
+            avatar_url=g.avatar_url,
             cover_url=g.cover_url,
             is_private=g.is_private,
             members_count=counts_map.get(g.id, 0),
@@ -336,3 +428,69 @@ async def list_group_members(
         )
         for row in rows
     ]
+
+
+@router.patch("/groups/{group_id}", response_model=GroupOut)
+async def update_group(
+    group_id: int,
+    payload: GroupUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Update a Group owned by the current user."""
+    group = (await db.execute(select(Group).where(Group.id == group_id))).scalar_one_or_none()
+    if group is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
+    if group.owner_id != current_user.id and not current_user.is_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to edit this Group")
+
+    updates = payload.model_dump(exclude_unset=True)
+    for field, value in updates.items():
+        if isinstance(value, str) and field == "name":
+            value = value.strip()
+        setattr(group, field, value)
+    await db.commit()
+    await db.refresh(group)
+
+    members_count = (
+        await db.execute(select(func.count(GroupMember.id)).where(GroupMember.group_id == group.id))
+    ).scalar_one()
+    is_member = (
+        await db.execute(
+            select(GroupMember.id).where(
+                GroupMember.group_id == group.id,
+                GroupMember.user_id == current_user.id,
+            )
+        )
+    ).scalar_one_or_none() is not None
+
+    return GroupOut(
+        id=group.id,
+        owner_id=group.owner_id,
+        name=group.name,
+        category=group.category,
+        description=group.description,
+        avatar_url=group.avatar_url,
+        cover_url=group.cover_url,
+        is_private=group.is_private,
+        members_count=int(members_count or 0),
+        is_member=is_member,
+        created_at=group.created_at,
+    )
+
+
+@router.delete("/groups/{group_id}", status_code=status.HTTP_200_OK)
+async def delete_group(
+    group_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a Group owned by the current user."""
+    group = (await db.execute(select(Group).where(Group.id == group_id))).scalar_one_or_none()
+    if group is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
+    if group.owner_id != current_user.id and not current_user.is_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to delete this Group")
+    await db.delete(group)
+    await db.commit()
+    return {"detail": "Group deleted"}

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, delete, desc, func, or_, select
@@ -10,6 +12,19 @@ from app.schemas.post import StoryOut
 from app.schemas.user import UserMe, UserPublic, UserUpdate
 
 router = APIRouter(prefix="/users", tags=["Users"])
+UPLOADS_DIR = Path(__file__).resolve().parents[2] / "uploads"
+
+
+def _remove_local_upload(url: str | None) -> None:
+    """Delete a local file in /uploads if the URL points to one."""
+    if not url or not url.startswith("/uploads/"):
+        return
+    filename = url.removeprefix("/uploads/").strip("/")
+    if not filename or "/" in filename or "\\" in filename:
+        return
+    target = UPLOADS_DIR / filename
+    if target.is_file():
+        target.unlink(missing_ok=True)
 
 
 class UserBrief(BaseModel):
@@ -18,6 +33,7 @@ class UserBrief(BaseModel):
     id: int
     username: str
     full_name: str | None = None
+    avatar_url: str | None = None
 
 
 class UserProfileOut(BaseModel):
@@ -26,6 +42,8 @@ class UserProfileOut(BaseModel):
     following_count: int = 0
     posts_count: int = 0
     is_following: bool = False
+    is_follow_pending: bool = False
+    friendship_status: str = "none"
     highlights: list[StoryOut] = []
     photos: list[str] = []
 
@@ -52,10 +70,12 @@ async def discover_users(
 ):
     """List other active users for search and follow suggestions."""
     blocked_subq = select(UserBlock.blocked_id).where(UserBlock.blocker_id == current_user.id)
+    blocked_by_subq = select(UserBlock.blocker_id).where(UserBlock.blocked_id == current_user.id)
     stmt = select(User).where(
         User.id != current_user.id,
         User.is_active.is_(True),
         User.id.notin_(blocked_subq),
+        User.id.notin_(blocked_by_subq),
     )
     if q:
         pattern = f"%{q.strip()}%"
@@ -78,10 +98,45 @@ async def update_my_profile(
     db: AsyncSession = Depends(get_db),
 ):
     """Update the authenticated user's profile fields."""
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    old_avatar = current_user.avatar_url
+    old_cover = current_user.cover_url
+    for field, value in updates.items():
         setattr(current_user, field, value)
     await db.commit()
     await db.refresh(current_user)
+    if "avatar_url" in updates and old_avatar and old_avatar != current_user.avatar_url:
+        _remove_local_upload(old_avatar)
+    if "cover_url" in updates and old_cover and old_cover != current_user.cover_url:
+        _remove_local_upload(old_cover)
+    return current_user
+
+
+@router.delete("/me/avatar", response_model=UserMe)
+async def delete_my_avatar(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Remove the authenticated user's profile picture."""
+    old_avatar = current_user.avatar_url
+    current_user.avatar_url = None
+    await db.commit()
+    await db.refresh(current_user)
+    _remove_local_upload(old_avatar)
+    return current_user
+
+
+@router.delete("/me/cover", response_model=UserMe)
+async def delete_my_cover(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Remove the authenticated user's cover photo."""
+    old_cover = current_user.cover_url
+    current_user.cover_url = None
+    await db.commit()
+    await db.refresh(current_user)
+    _remove_local_upload(old_cover)
     return current_user
 
 
@@ -185,6 +240,24 @@ async def list_friend_requests(
     return list((await db.execute(stmt)).scalars().all())
 
 
+@router.get("/friend-requests/sent", response_model=list[UserBrief])
+async def list_sent_friend_requests(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """List pending outgoing friend requests sent by the current user."""
+    stmt = (
+        select(User)
+        .join(Friendship, Friendship.addressee_id == User.id)
+        .where(
+            Friendship.requester_id == current_user.id,
+            Friendship.status == FollowStatus.PENDING,
+        )
+        .order_by(desc(Friendship.created_at))
+    )
+    return list((await db.execute(stmt)).scalars().all())
+
+
 @router.post("/{user_id}/friend-request", status_code=status.HTTP_200_OK)
 async def send_friend_request(
     user_id: int,
@@ -198,9 +271,6 @@ async def send_friend_request(
     target = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
     if target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-
-    if await _is_blocked(db, current_user.id, user_id):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot follow blocked user")
 
     if await _is_blocked(db, current_user.id, user_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot send friend request to blocked user")
@@ -326,9 +396,6 @@ async def block_user(
     if target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
-    if await _is_blocked(db, current_user.id, user_id):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Cannot follow blocked user")
-
     existing = (
         await db.execute(
             select(UserBlock).where(
@@ -413,15 +480,36 @@ async def get_user_profile(
             await db.execute(select(func.count(Post.id)).where(Post.user_id == user_id))
         ).scalar_one()
     )
-    is_following = (
+    follow_row = (
         await db.execute(
-            select(Follow.id).where(
+            select(Follow).where(
                 Follow.follower_id == current_user.id,
                 Follow.following_id == user_id,
-                Follow.status == FollowStatus.ACCEPTED,
             )
         )
-    ).scalar_one_or_none() is not None
+    ).scalar_one_or_none()
+    is_following = follow_row is not None and follow_row.status == FollowStatus.ACCEPTED
+    is_follow_pending = follow_row is not None and follow_row.status == FollowStatus.PENDING
+
+    friendship_status = "none"
+    if current_user.id != user_id:
+        friendship_row = (
+            await db.execute(
+                select(Friendship).where(
+                    or_(
+                        and_(Friendship.requester_id == current_user.id, Friendship.addressee_id == user_id),
+                        and_(Friendship.requester_id == user_id, Friendship.addressee_id == current_user.id),
+                    )
+                )
+            )
+        ).scalar_one_or_none()
+        if friendship_row is not None:
+            if friendship_row.status == FollowStatus.ACCEPTED:
+                friendship_status = "friends"
+            elif friendship_row.requester_id == current_user.id:
+                friendship_status = "request_sent"
+            else:
+                friendship_status = "request_received"
 
     highlight_rows = (
         await db.execute(
@@ -465,6 +553,8 @@ async def get_user_profile(
         following_count=following_count,
         posts_count=posts_count,
         is_following=is_following,
+        is_follow_pending=is_follow_pending,
+        friendship_status=friendship_status,
         highlights=highlights,
         photos=photos,
     )
