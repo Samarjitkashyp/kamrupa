@@ -1,10 +1,17 @@
+import asyncio
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import re
+import shutil
+import tempfile
+import urllib.parse
+import urllib.request
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from pydantic import BaseModel, Field
 from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -39,11 +46,80 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".3gp", ".ogv"}
+FFMPEG_FALLBACK = Path(r"C:\Users\Samarjit1\AppData\Local\Microsoft\WinGet\Links\ffmpeg.EXE")
+
+
+async def _run_ffmpeg(cmd: list[str], timeout: float = 60.0) -> bool:
+    """Run an ffmpeg command asynchronously and return True if it exits cleanly."""
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return False
+    return proc.returncode == 0
+
+
+async def _trim_video_in_place(dest: Path, max_seconds: int) -> None:
+    """Trim a saved video file to at most max_seconds using ffmpeg."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin and FFMPEG_FALLBACK.exists():
+        ffmpeg_bin = str(FFMPEG_FALLBACK)
+    if not ffmpeg_bin:
+        return
+
+    trimmed_dest = dest.with_name(f"{dest.stem}_trimmed{dest.suffix}")
+    try:
+        copy_cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(dest),
+            "-t",
+            str(max_seconds),
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(trimmed_dest),
+        ]
+        ok = await _run_ffmpeg(copy_cmd)
+        if not ok or not trimmed_dest.exists() or trimmed_dest.stat().st_size == 0:
+            trimmed_dest.unlink(missing_ok=True)
+            reencode_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(dest),
+                "-t",
+                str(max_seconds),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                str(trimmed_dest),
+            ]
+            ok = await _run_ffmpeg(reencode_cmd)
+
+        if ok and trimmed_dest.exists() and trimmed_dest.stat().st_size > 0:
+            trimmed_dest.replace(dest)
+    finally:
+        trimmed_dest.unlink(missing_ok=True)
 
 
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
 async def upload_media(
     file: UploadFile = File(...),
+    max_seconds: int | None = Query(default=None, ge=1, le=300),
     _: User = Depends(get_current_user),
 ):
     """Upload an image or video file locally and return its served URL."""
@@ -64,6 +140,8 @@ async def upload_media(
     if len(data) > 50 * 1024 * 1024:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="File exceeds 50MB limit")
     dest.write_bytes(data)
+    if is_video and max_seconds is not None:
+        await _trim_video_in_place(dest, max_seconds)
     return {"url": f"/uploads/{filename}", "media_type": "video" if is_video else "image"}
 
 
@@ -607,18 +685,220 @@ async def delete_post(
     await db.commit()
 
 
+class StoryMusicMergeIn(BaseModel):
+    media_url: str
+    music_url: str
+    start_sec: int = Field(default=0, ge=0, le=300)
+    duration_sec: int = Field(default=15, ge=1, le=60)
+
+
+def _get_ffmpeg_bin() -> str | None:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin and FFMPEG_FALLBACK.exists():
+        ffmpeg_bin = str(FFMPEG_FALLBACK)
+    return ffmpeg_bin
+
+
+def _fetch_itunes_music(term: str) -> list[dict]:
+    encoded_term = urllib.parse.quote_plus(term)
+    url = f"https://itunes.apple.com/search?term={encoded_term}&media=music&entity=song&limit=20"
+    req = urllib.request.Request(url, headers={"User-Agent": "KamrupaApp/1.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    tracks: list[dict] = []
+    for item in data.get("results", []):
+        preview_url = item.get("previewUrl")
+        if not preview_url:
+            continue
+        tracks.append(
+            {
+                "id": str(item.get("trackId") or uuid4().hex),
+                "title": item.get("trackName") or "Unknown Title",
+                "artist": item.get("artistName") or "Unknown Artist",
+                "artwork_url": item.get("artworkUrl100") or item.get("artworkUrl60") or "",
+                "preview_url": preview_url,
+                "duration_sec": 30,
+            }
+        )
+    return tracks
+
+
+def _download_music_to_temp(music_url: str) -> Path:
+    req = urllib.request.Request(music_url, headers={"User-Agent": "KamrupaApp/1.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        audio_bytes = resp.read()
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".m4a") as tmp:
+        tmp.write(audio_bytes)
+        return Path(tmp.name)
+
+
+@router.get("/music")
+async def search_music(q: str = Query(default="")):
+    """Search iTunes music previews for story soundtracks."""
+    term = q.strip() or "assamese bihu"
+    try:
+        return await asyncio.to_thread(_fetch_itunes_music, term)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Music search failed: {exc}",
+        ) from exc
+
+
+@router.post("/stories/merge-music")
+async def merge_story_music(
+    payload: StoryMusicMergeIn,
+    current_user: User = Depends(get_current_user),
+):
+    """Merge a selected music preview onto an uploaded story image or video."""
+    _ = current_user
+    media_url = payload.media_url.strip()
+    if not media_url.startswith("/uploads/"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid local media_url")
+
+    rel_name = media_url.removeprefix("/uploads/").split("?", 1)[0].strip()
+    if not rel_name or "/" in rel_name or "\\" in rel_name:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid media filename")
+
+    upload_root = UPLOAD_DIR.resolve()
+    media_path = (upload_root / rel_name).resolve()
+    if media_path.parent != upload_root or not media_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media file not found")
+
+    music_url = payload.music_url.strip()
+    if not (music_url.startswith("http://") or music_url.startswith("https://")):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid music_url")
+
+    ffmpeg_bin = _get_ffmpeg_bin()
+    if not ffmpeg_bin:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="ffmpeg is not available")
+
+    temp_audio_path: Path | None = None
+    out_name = f"{uuid4().hex}.mp4"
+    out_path = UPLOAD_DIR / out_name
+    try:
+        try:
+            temp_audio_path = await asyncio.to_thread(_download_music_to_temp, music_url)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Failed to download music: {exc}",
+            ) from exc
+
+        ext = media_path.suffix.lower()
+        is_image = ext in {".png", ".jpg", ".jpeg", ".webp"}
+        if is_image:
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-loop",
+                "1",
+                "-i",
+                str(media_path),
+                "-ss",
+                str(payload.start_sec),
+                "-t",
+                str(payload.duration_sec),
+                "-i",
+                str(temp_audio_path),
+                "-c:v",
+                "libx264",
+                "-tune",
+                "stillimage",
+                "-pix_fmt",
+                "yuv420p",
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:a",
+                "aac",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
+            ok = await _run_ffmpeg(cmd, timeout=90.0)
+        else:
+            copy_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(media_path),
+                "-ss",
+                str(payload.start_sec),
+                "-t",
+                str(payload.duration_sec),
+                "-i",
+                str(temp_audio_path),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
+            ok = await _run_ffmpeg(copy_cmd, timeout=90.0)
+            if not ok or not out_path.exists() or out_path.stat().st_size == 0:
+                out_path.unlink(missing_ok=True)
+                reencode_cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-i",
+                    str(media_path),
+                    "-ss",
+                    str(payload.start_sec),
+                    "-t",
+                    str(payload.duration_sec),
+                    "-i",
+                    str(temp_audio_path),
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                    "-movflags",
+                    "+faststart",
+                    str(out_path),
+                ]
+                ok = await _run_ffmpeg(reencode_cmd, timeout=90.0)
+
+        if not ok or not out_path.exists() or out_path.stat().st_size == 0:
+            out_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to merge music with media",
+            )
+
+        return {"url": f"/uploads/{out_name}"}
+    finally:
+        if temp_audio_path is not None:
+            temp_audio_path.unlink(missing_ok=True)
+
+
 @router.post("/stories", response_model=StoryOut, status_code=status.HTTP_201_CREATED)
 async def create_story(
     payload: StoryCreate,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Publish a 24-hour ephemeral story."""
+    """Publish a 12-hour ephemeral story."""
     story = Story(
         user_id=current_user.id,
         media_url=payload.media_url,
         caption=payload.caption,
-        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=12),
     )
     db.add(story)
     await db.commit()
@@ -635,12 +915,28 @@ async def create_story(
     )
 
 
+@router.delete("/stories/{story_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_story(
+    story_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a story owned by the current user."""
+    story = (await db.execute(select(Story).where(Story.id == story_id))).scalar_one_or_none()
+    if story is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
+    if story.user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the story owner can delete it")
+    await db.delete(story)
+    await db.commit()
+
+
 @router.get("/stories", response_model=list[StoryOut])
 async def get_active_stories(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """List unexpired or highlighted stories from followed users, friends, and self."""
+    """List unexpired, non-archived stories from followed users, friends, and self."""
     now = datetime.now(timezone.utc)
     following_subq = select(Follow.following_id).where(
         Follow.follower_id == current_user.id,
@@ -658,7 +954,8 @@ async def get_active_stories(
         select(Story, User.username)
         .join(User, Story.user_id == User.id)
         .where(
-            or_(Story.expires_at > now, Story.is_highlighted.is_(True)),
+            Story.expires_at > now,
+            Story.is_highlighted.is_(False),
             or_(
                 Story.user_id == current_user.id,
                 Story.user_id.in_(following_subq),
@@ -666,7 +963,7 @@ async def get_active_stories(
                 Story.user_id.in_(friends_as_addr),
             ),
         )
-        .order_by(desc(Story.is_highlighted), desc(Story.created_at))
+        .order_by(desc(Story.created_at))
     )
     rows = (await db.execute(stmt)).all()
     return [
@@ -737,3 +1034,19 @@ async def toggle_story_highlight(
         created_at=story.created_at,
         expires_at=story.expires_at,
     )
+
+
+@router.delete("/stories/{story_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_story(
+    story_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a story owned by the current user."""
+    story = (await db.execute(select(Story).where(Story.id == story_id))).scalar_one_or_none()
+    if story is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Story not found")
+    if story.user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the story owner can delete it")
+    await db.delete(story)
+    await db.commit()
